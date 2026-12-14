@@ -11265,5 +11265,190 @@ function togglePasswordVisibility(inputId, btnEl) {
         }
     };
 })();
-</script>           
+</script>      
+        <!-- ส่วนเสริม: ขอบเขตตรงตามที่เลือกจริง + อัปเดตลิงก์ตรงข้อมูลใหม่ + Admin แก้ไขชื่อ/รายละเอียด -->
+<script>
+(function () {
+    const $ = (id) => document.getElementById(id);
+    const attr = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    const isAdmin = () => !!(currentLoggedInUser && currentLoggedInUser.role === 'admin');
+
+    /* ---------- 1) ป้ายขอบเขต ใช้ค่าที่เลือกจริง ไม่เดาจากข้อมูล ---------- */
+    window.getScopeLabel = function (preset, locType) {
+        const p = preset || 'RAW_ALL';
+        const side = locType === 'IPD_ONLY' ? 'IPD' : locType === 'OPD_ONLY' ? 'OPD' : 'ALL';
+        if (['CPM_OPD', 'CPM_IPD', 'OPD_ME', 'IPD_ME'].includes(p)) return p;
+        if (p === 'CPM_ALL') return side === 'ALL' ? 'CPM_ALL' : `CPM_${side}`;
+        if (p === 'ALL_ME') return side === 'ALL' ? 'ALL_ME' : `${side}_ME`;
+        return side === 'ALL' ? 'RAW_ALL' : `RAW_${side}`;
+    };
+
+    window.buildScopeSubtitle = function (rows, preset, locType) {
+        const loc = locType || $('filter-location-type')?.value || 'ALL';
+        return `ขอบเขต: ${getScopeLabel(preset, loc)} • ข้อมูล ${rows.length} รายการ`;
+    };
+
+    window.fixAutoSubtitle = function (text) {
+        const t = String(text || '').trim();
+        if (!(AUTO_SUBTITLE.test(t) && rawData.length)) return t;
+        const ui = window._viewerRecord?.snapshot_payload?.uiState || {};
+        return buildScopeSubtitle(rawData, ui.scopePreset || scopePreset, ui.locationType || null);
+    };
+
+    /* ---------- 2) บันทึก/อัปเดตลิงก์ ให้ตรงข้อมูลชุดปัจจุบันจริง ---------- */
+    const origPayload = window.buildInteractiveSnapshotPayload;
+    window.buildInteractiveSnapshotPayload = function () {
+        const p = origPayload();
+        p.uiState.locationType = $('filter-location-type')?.value || 'ALL';
+        return p;
+    };
+
+    function refreshAutoSubtitle() {
+        const el = $('sb-report-subtitle');
+        if (!el) return;
+        const t = el.value.trim();
+        if (!t || AUTO_SUBTITLE.test(t)) el.value = buildScopeSubtitle(filteredData, scopePreset);
+    }
+    ['submitSnapshotToSupabase', 'updateExistingSupabaseReport'].forEach(name => {
+        const fn = window[name];
+        window[name] = function (...args) { refreshAutoSubtitle(); return fn.apply(this, args); };
+    });
+
+    /* ---------- 3) หน้าคลังรายงาน: ดึงขอบเขตจริง + ปุ่มแก้ไขสำหรับ Admin ---------- */
+    function archiveSubtitle(item) {
+        const t = String(item.subtitle || '').trim();
+        if (t && !AUTO_SUBTITLE.test(t)) return t;               // ข้อความที่ Admin พิมพ์เอง
+        const total = item.total_cases || 0;
+        if (item.scope_preset) return `ขอบเขต: ${getScopeLabel(item.scope_preset, item.scope_loc)} • ข้อมูล ${total} รายการ`;
+        const m = t.match(/ขอบเขต:\s*(\S+)/);
+        return `ขอบเขต: ${m ? m[1] : 'RAW_ALL'} • ข้อมูล ${total} รายการ`;
+    }
+
+    window.fetchSupabaseArchiveList = async function () {
+        const container = $('sb-archive-list-container');
+        const cfg = getSupabaseConfig();
+        if (!cfg.isReady) {
+            toggleArchiveConfigPanel(true);
+            if (container) container.innerHTML = `<div class="text-center py-8 space-y-2"><p class="text-slate-700 font-bold">ยังไม่ได้ตั้งค่าการเชื่อมต่อฐานข้อมูล Supabase</p></div>`;
+            return;
+        }
+        if (container) container.innerHTML = `<div class="text-center py-10 text-slate-400">กำลังดึงรายการรายงานจากฐานข้อมูล...</div>`;
+        const base = 'id,title,subtitle,source_file,total_cases,summary_stats,created_at';
+        const ext = base + ',scope_preset:snapshot_payload->uiState->>scopePreset,scope_loc:snapshot_payload->uiState->>locationType';
+        const q = (sel) => fetch(`${cfg.url}/rest/v1/me_published_reports?select=${sel}&order=created_at.desc&limit=100`, { headers: sbAuthHeaders(cfg) });
+        try {
+            let res = await q(ext);
+            if (!res.ok) res = await q(base);
+            if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+            sbArchiveCache = await res.json();
+            renderSupabaseArchiveList(sbArchiveCache);
+        } catch (err) {
+            console.error(err);
+            toggleArchiveConfigPanel(true);
+            if (container) container.innerHTML = `<div class="text-center py-8 space-y-2"><p class="text-rose-600 font-bold">ไม่สามารถดึงข้อมูลได้ (${escapeOnePageHtml(err.message || 'Connection Error')})</p></div>`;
+        }
+    };
+
+    window.renderSupabaseArchiveList = function (items) {
+        const container = $('sb-archive-list-container');
+        if (!container) return;
+        if (!items || items.length === 0) {
+            container.innerHTML = `<div class="text-center py-10 text-slate-400">ยังไม่มีรายการผลวิเคราะห์ที่บันทึกไว้ในฐานข้อมูล</div>`;
+            return;
+        }
+        const canDelete = hasUserPermission('supabaseDelete');
+        const admin = isAdmin();
+        container.innerHTML = items.map(item => {
+            const st = item.summary_stats || {};
+            const dtStr = item.created_at ? new Date(item.created_at).toLocaleString('th-TH') : '-';
+            return `
+            <div class="border border-slate-200 hover:border-teal-400 bg-white rounded-xl shadow-xs transition-all">
+                <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="space-y-1">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="px-2 py-0.5 text-[10px] font-bold bg-teal-100 text-teal-900 rounded">ทั้งหมด ${item.total_cases || 0} เคส</span>
+                            <h4 class="font-bold text-slate-900 text-sm">${escapeOnePageHtml(item.title)}</h4>
+                        </div>
+                        <p class="text-[11px] text-slate-500">${escapeOnePageHtml(archiveSubtitle(item))} • ไฟล์: ${escapeOnePageHtml(item.source_file || '-')} • บันทึกเมื่อ ${dtStr}</p>
+                        <div class="flex flex-wrap gap-1.5 pt-1 text-[10px] font-bold">
+                            <span class="px-2 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200">Near Miss (A-B): ${st.ab ?? '-'}</span>
+                            <span class="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">ระดับ C: ${st.c ?? '-'}</span>
+                            <span class="px-2 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200">ระดับ D: ${st.d ?? '-'}</span>
+                            <span class="px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">Harm (E-I): ${st.ei ?? '-'}</span>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 shrink-0">
+                        ${admin ? `<button onclick="toggleArchiveEdit('${item.id}')" class="px-3 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl border border-indigo-200">✏️ แก้ไข</button>` : ''}
+                        ${canDelete ? `<button onclick="deleteSupabaseReport('${item.id}')" class="px-3 py-2 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-xl border border-rose-200">🗑 ลบ</button>` : ''}
+                        <button onclick="copySpecificReportUrl('${item.id}')" class="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl border border-slate-200">คัดลอกลิงก์</button>
+                        <button onclick="closeSupabaseArchiveModal(); openSharedReportViewer('${item.id}');" class="px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl shadow-sm">เปิดดูรายงานนี้</button>
+                    </div>
+                </div>
+                <div id="sb-edit-${item.id}" class="hidden border-t border-indigo-100 bg-indigo-50/40 rounded-b-xl p-4 space-y-2"></div>
+            </div>`;
+        }).join('');
+    };
+
+    /* ---------- 4) Admin แก้ไข ชื่อ / รายละเอียด / ชื่อไฟล์ ---------- */
+    window.toggleArchiveEdit = function (id) {
+        if (!isAdmin()) return showToast('เฉพาะ Admin เท่านั้นที่แก้ไขได้');
+        const item = sbArchiveCache.find(x => x.id === id);
+        const box = $('sb-edit-' + id);
+        if (!item || !box) return;
+        if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+        box.innerHTML = `
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <div class="sm:col-span-2"><label class="block font-bold text-slate-700 mb-1">ชื่อรายงาน</label>
+                    <input id="sb-edit-title-${id}" value="${attr(item.title)}" class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 font-bold"></div>
+                <div class="sm:col-span-2"><label class="block font-bold text-slate-700 mb-1">รายละเอียด / ขอบเขต / หน่วยงาน</label>
+                    <input id="sb-edit-sub-${id}" value="${attr(archiveSubtitle(item))}" class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5"></div>
+                <div class="sm:col-span-2"><label class="block font-bold text-slate-700 mb-1">ชื่อไฟล์ต้นทาง (ข้อความที่แสดง)</label>
+                    <input id="sb-edit-file-${id}" value="${attr(item.source_file)}" class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5"></div>
+            </div>
+            <div class="flex items-center justify-between gap-2 pt-1">
+                <span id="sb-edit-msg-${id}" class="text-[11px] font-semibold text-slate-500">แก้เฉพาะข้อความ ไม่กระทบข้อมูลและกราฟ</span>
+                <div class="flex gap-2">
+                    <button onclick="$('sb-edit-${id}') && document.getElementById('sb-edit-${id}').classList.add('hidden')" class="px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg">ยกเลิก</button>
+                    <button onclick="saveArchiveEdit('${id}')" class="px-4 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg">บันทึกการแก้ไข</button>
+                </div>
+            </div>`;
+        box.classList.remove('hidden');
+    };
+
+    window.saveArchiveEdit = async function (id) {
+        if (!isAdmin()) return showToast('เฉพาะ Admin เท่านั้นที่แก้ไขได้');
+        const cfg = getSupabaseConfig();
+        const msg = $('sb-edit-msg-' + id);
+        const title = ($('sb-edit-title-' + id)?.value || '').trim();
+        if (!title) return showToast('กรุณาระบุชื่อรายงาน');
+        const body = {
+            title,
+            subtitle: ($('sb-edit-sub-' + id)?.value || '').trim(),
+            source_file: ($('sb-edit-file-' + id)?.value || '').trim()
+        };
+        if (msg) { msg.textContent = 'กำลังบันทึก...'; msg.style.color = ''; }
+        try {
+            const res = await fetch(`${cfg.url}/rest/v1/me_published_reports?id=eq.${encodeURIComponent(id)}&select=id`, {
+                method: 'PATCH',
+                headers: sbAuthHeaders(cfg, { 'Content-Type': 'application/json', 'Prefer': 'return=representation' }),
+                body: JSON.stringify(body)
+            });
+            if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
+            if (!(await res.json()).length) throw new Error('42501');
+            const item = sbArchiveCache.find(x => x.id === id);
+            if (item) Object.assign(item, body);
+            filterSupabaseArchiveList();
+            showToast('แก้ไขข้อมูลรายงานเรียบร้อยแล้ว');
+        } catch (err) {
+            console.error(err);
+            if (msg) {
+                msg.style.color = '#e11d48';
+                msg.textContent = /42501|permission denied/.test(err.message)
+                    ? 'ไม่มีสิทธิ์ update ใน Supabase กรุณารัน SQL เปิดสิทธิ์ update ก่อน (ดูคำอธิบาย)'
+                    : 'บันทึกไม่สำเร็จ: ' + String(err.message).slice(0, 90);
+            }
+        }
+    };
+})();
+</script>    
 </body></html>
